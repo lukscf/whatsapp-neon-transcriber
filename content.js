@@ -318,11 +318,62 @@ function enqueue(id) {
   pump();
 }
 
+// ---------- o áudio que você toca vem primeiro ----------
+// O inject.js publica no <html> se você está ouvindo um áudio (data-wt-playing) ou acabou de
+// mandar tocar um (data-wt-hold-until). Nesse tempo a fila não aperta play em nada: apertar
+// o play de outro balão pararia o áudio que você está ouvindo.
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const listening = () => {
+  const d = document.documentElement.dataset;
+  return d.wtPlaying === "1" || +(d.wtHoldUntil || 0) > Date.now();
+};
+
+// Bytes do áudio que você mesmo tocou (o inject.js manda junto com o seu play):
+// transcreve sem precisar apertar play de novo depois.
+const tapped = new Map(); // data-id -> { buf, mime }
+
+// play de verdade num áudio recebido: pede ao inject.js os bytes desse play.
+// Qualquer outro play de verdade limpa o pedido, pra não transcrever um áudio no balão errado.
+function onUserPlay(e) {
+  if (!e.isTrusted || !(e.target instanceof Element) || e.target.closest(".wt-box")) return;
+  const btn = e.target.closest(PLAY_SEL);
+  if (!btn) return;
+  const root = document.documentElement;
+  delete root.dataset.wtTap;
+  const msg = btn.closest("#main [data-id]");
+  const id = msg && msg.getAttribute("data-id");
+  if (!id || !ready || cached(id) || isOutgoing(msg)) return;
+  if (!settings.auto && !queued.has(id)) return; // transcrição manual: só com "Transcrever"
+  root.dataset.wtTap = id;
+}
+document.addEventListener("pointerdown", onUserPlay, true);
+document.addEventListener("click", onUserPlay, true);
+
+window.addEventListener("message", (e) => {
+  if (e.source !== window || !e.data || e.data.__wt !== "tap") return;
+  const { id, buf, mime } = e.data;
+  if (!id || cached(id)) return;
+  tapped.set(id, { buf, mime });
+  // passa na frente da fila
+  const i = queue.indexOf(id);
+  if (i >= 0) queue.splice(i, 1);
+  queue.unshift(id);
+  queued.add(id);
+  scheduleScan();
+  pump();
+});
+
 async function pump() {
   if (busy) return;
   busy = true;
   while (queue.length) {
-    const id = queue.shift();
+    // áudio já tocado por você vai direto; os outros esperam você terminar de ouvir
+    let id = queue.find((q) => tapped.has(q));
+    if (!id) {
+      if (listening()) { await sleep(500); continue; }
+      id = queue[0];
+    }
+    queue.splice(queue.indexOf(id), 1);
     try {
       // A primeira transcrição depois de abrir o WhatsApp às vezes falha (extensão
       // acordando, modelo carregando, áudio ainda não baixado). Tenta mais uma vez,
@@ -330,22 +381,32 @@ async function pump() {
       let r;
       for (let attempt = 0; ; attempt++) {
         try {
-          const msg = document.querySelector(`#main [data-id="${CSS.escape(id)}"]`);
-          const btn = msg && msg.querySelector(PLAY_SEL);
-          if (!btn) throw Object.assign(new Error("abra a conversa do áudio e tente de novo"), { final: true });
-          const { buf, mime } = await capture(btn);
-          r = await chrome.runtime.sendMessage({ type: "transcribe", b64: toB64(buf), mime });
+          let audio = tapped.get(id);
+          tapped.delete(id);
+          if (!audio) {
+            const msg = document.querySelector(`#main [data-id="${CSS.escape(id)}"]`);
+            const btn = msg && msg.querySelector(PLAY_SEL);
+            if (!btn) throw Object.assign(new Error("abra a conversa do áudio e tente de novo"), { final: true });
+            audio = await capture(btn);
+          }
+          r = await chrome.runtime.sendMessage({ type: "transcribe", b64: toB64(audio.buf), mime: audio.mime });
           if (!r || !r.ok) throw new Error((r && r.error) || "falha na transcrição");
           break;
         } catch (e) {
+          if (e.aborted) throw e;
           if (e.final || attempt >= 1) throw e;
-          await new Promise((res) => setTimeout(res, 1500));
+          await sleep(1500);
         }
       }
       cache[id] = { t: r.text, at: Date.now() };
       freshIds.add(id);
       saveCache();
     } catch (e) {
+      if (e.aborted) {
+        // você deu play enquanto a extensão capturava: volta pra fila e espera você ouvir
+        if (!queue.includes(id)) queue.push(id);
+        continue;
+      }
       queued.delete(id);
       showError(id, e.message || String(e));
       continue;
@@ -365,6 +426,7 @@ function capture(btn) {
       if (e.source !== window || !e.data || e.data.id !== reqId) return;
       done();
       if (e.data.__wt === "audio") resolve(e.data);
+      else if (e.data.__wt === "abort") reject(Object.assign(new Error("captura cancelada"), { aborted: true }));
       else reject(new Error(e.data.msg));
     }
     function done() {
