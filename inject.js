@@ -2,27 +2,96 @@
 // data-wt-capture, o próximo play() de áudio é interceptado: o áudio toca mudo,
 // é pausado na hora e os bytes (já decifrados pelo WhatsApp) vão pro content script.
 //
-// Proteção contra áudio tocando sozinho ao abrir uma conversa:
-// - play() logo depois de um clique de verdade do usuário (isTrusted) num balão de áudio
-//   nunca é capturado nem bloqueado: toca normalmente. O clique que abre a conversa não conta
-//   (ele fica fora dos balões), nem o clique automático da transcrição (não é isTrusted).
+// Regra principal: o áudio que VOCÊ manda tocar vale mais que a transcrição.
+// - Clique de verdade (isTrusted) no play de um balão abre uma janela de escuta: a captura
+//   pendente é cancelada (o content script tenta de novo depois) e todo play() de áudio
+//   nessa janela toca com som, inclusive o play() que o WhatsApp dá quando termina de
+//   baixar o áudio (antes ele caía na proteção e saía mudo e pausado).
+// - Enquanto você escuta (e um pouco depois, pro WhatsApp emendar o próximo áudio), o
+//   content script não captura nada: ele lê data-wt-hold-until e data-wt-playing.
+// - O play que você deu serve para a transcrição: se o content script marcou data-wt-tap,
+//   os bytes desse áudio vão pra ele sem silenciar nada.
+//
+// Proteção contra áudio tocando sozinho ao abrir uma conversa (continua valendo):
+// - O clique que abre a conversa não conta (fica fora dos balões), nem o clique automático
+//   da transcrição (não é isTrusted).
 // - O WhatsApp às vezes chama play() mais de uma vez para o mesmo áudio (aquecimento, áudio
 //   ainda baixando). Por isso, durante a captura e alguns segundos depois dela, qualquer play()
 //   de áudio sem gesto do usuário também toca mudo e é pausado na hora.
 (() => {
   const root = document.documentElement;
   const origPlay = HTMLMediaElement.prototype.play;
-  const GUARD_MS = 4000;
+  const GUARD_MS = 4000;    // proteção depois de uma captura
+  const LISTEN_MS = 20000;  // prazo pro WhatsApp baixar o áudio que você mandou tocar
+  const GRACE_MS = 2500;    // depois de pausar/terminar: o WhatsApp emenda o próximo áudio
   let guardUntil = 0;
+  let listenUntil = 0;
+
+  // botões de play (não de pausa): só eles abrem a janela de escuta
+  const PLAY_UI = [
+    '[data-icon="audio-play"]', '[data-icon="ptt-play"]', '[data-icon="ptt-status-play"]',
+    'button[aria-label="Reproduzir mensagem de voz"]', 'button[aria-label="Play voice message"]',
+    'button[aria-label^="Reproduzir" i][aria-label*="voz" i]', 'button[aria-label^="Play" i][aria-label*="voice" i]'
+  ].join(",");
+  const AUDIO_UI = PLAY_UI + ',[data-icon="audio-pause"],[data-icon="ptt-pause"]';
+
+  // ----- captura muda -----
+  // silenced: elemento -> { muted original, quantas capturas mudas em andamento }
+  const silenced = new Map();
+  const userPlayedAt = new WeakMap();
+
+  function unsilence(el) {
+    const s = silenced.get(el);
+    if (s) { el.muted = s.muted; silenced.delete(el); }
+  }
+
+  // ----- estado de escuta, lido pelo content script -----
+  const playing = new Set();
+  let holdUntil = 0;
+  function publish() {
+    root.dataset.wtPlaying = playing.size ? "1" : "";
+    root.dataset.wtHoldUntil = String(Math.max(holdUntil, listenUntil));
+  }
+  const watched = new WeakSet();
+  function watch(el) {
+    if (watched.has(el)) return;
+    watched.add(el);
+    el.addEventListener("playing", () => {
+      if (silenced.has(el)) return; // captura tocando muda: não é escuta
+      playing.add(el);
+      listenUntil = 0; // o áudio pedido começou: daqui pra frente vale o "tocando"
+      delete root.dataset.wtTap; // pedido de bytes que não foi usado não vale pro próximo áudio
+      publish();
+    });
+    const stop = () => {
+      if (!playing.delete(el)) return;
+      holdUntil = Date.now() + GRACE_MS;
+      publish();
+    };
+    el.addEventListener("pause", stop);
+    el.addEventListener("ended", stop);
+    el.addEventListener("emptied", stop);
+  }
 
   // último clique/tecla de verdade do usuário num balão de áudio da conversa
-  const AUDIO_UI = '[data-icon="audio-play"],[data-icon="ptt-play"],[data-icon="ptt-status-play"],[data-icon="audio-pause"],[data-icon="ptt-pause"]';
   let lastUserAudioAction = 0;
   const onUserAction = (e) => {
     if (!e.isTrusted || !(e.target instanceof Element)) return;
     if (e.target.closest(".wt-box")) return; // botões da própria extensão ("Transcrever", "ver tudo")
     const msg = e.target.closest("#main [data-id]");
-    if (e.target.closest(AUDIO_UI) || (msg && msg.querySelector(AUDIO_UI))) lastUserAudioAction = Date.now();
+    if (!(e.target.closest(AUDIO_UI) || (msg && msg.querySelector(AUDIO_UI)))) return;
+    lastUserAudioAction = Date.now();
+    // apertou play (não pausa): abre a janela de escuta e cancela a captura em andamento
+    if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+    if (!(e.target.closest(PLAY_UI) || (msg && msg.querySelector(PLAY_UI)))) return;
+    listenUntil = Date.now() + LISTEN_MS;
+    guardUntil = 0;
+    const id = root.dataset.wtCapture;
+    if (id) {
+      delete root.dataset.wtCapture;
+      window.postMessage({ __wt: "abort", id }, "*");
+    }
+    publish();
   };
   document.addEventListener("pointerdown", onUserAction, true);
   document.addEventListener("click", onUserAction, true);
@@ -31,25 +100,49 @@
 
   // toca mudo e pausa assim que o play() resolve (mantém os eventos que o WhatsApp espera)
   function silentPlay(el, args) {
-    const prevMuted = el.muted;
+    const s = silenced.get(el) || { muted: el.muted, n: 0 };
+    s.n++;
+    silenced.set(el, s);
     el.muted = true;
+    const started = Date.now();
     const p = origPlay.apply(el, args);
     Promise.resolve(p)
-      .then(() => { el.pause(); el.currentTime = 0; })
+      .then(() => {
+        // você mandou tocar este mesmo áudio enquanto a captura rodava: não pausa
+        if ((userPlayedAt.get(el) || 0) >= started) return;
+        el.pause(); el.currentTime = 0;
+      })
       .catch(() => {})
-      .finally(() => { el.muted = prevMuted; });
+      .finally(() => {
+        // só a última captura devolve o som (antes, duas capturas seguidas deixavam o áudio mudo)
+        if (silenced.get(el) === s && --s.n <= 0) unsilence(el);
+      });
     return p;
   }
 
+  // o áudio que você mandou tocar: com som, e serve pra transcrição se o content script pediu
+  function userPlay(el, args, src) {
+    userPlayedAt.set(el, Date.now());
+    unsilence(el);
+    watch(el);
+    guardUntil = 0;
+    const tap = root.dataset.wtTap;
+    if (tap && src && /^blob:/.test(src)) {
+      delete root.dataset.wtTap;
+      fetch(src).then((r) => r.blob())
+        .then((b) => b.arrayBuffer().then((buf) =>
+          window.postMessage({ __wt: "tap", id: tap, mime: b.type || "audio/ogg", buf }, "*", [buf])))
+        .catch(() => {});
+    }
+    return origPlay.apply(el, args);
+  }
+
   HTMLMediaElement.prototype.play = function (...args) {
+    if (this.tagName !== "AUDIO") return origPlay.apply(this, args);
     const id = root.dataset.wtCapture;
     const src = this.currentSrc || this.src;
-    const isAudio = this.tagName === "AUDIO";
-    // clique de verdade do usuário: sempre toca, e encerra a janela de proteção
-    if (!isAudio || userGesture()) {
-      if (isAudio) guardUntil = 0;
-      return origPlay.apply(this, args);
-    }
+    // clique de verdade do usuário, ou o WhatsApp terminando de baixar o áudio que ele pediu
+    if (userGesture() || (!id && Date.now() < listenUntil)) return userPlay(this, args, src);
     // Na primeira interação da página o WhatsApp dá play() em elementos de mídia sem
     // fonte (para destravar o áudio do navegador). Esses passam direto. Áudios de voz
     // vêm de blob:; data: e outras fontes não são capturados.
@@ -65,6 +158,8 @@
     }
     // segundo play() do mesmo áudio (ou de outro) logo depois de uma captura, sem gesto: mudo
     if (src && (id || Date.now() < guardUntil)) return silentPlay(this, args);
+    // o WhatsApp emendando o próximo áudio depois do que você ouviu: conta como escuta
+    if (src) watch(this);
     return origPlay.apply(this, args);
   };
 })();

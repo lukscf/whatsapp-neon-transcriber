@@ -1,5 +1,14 @@
 # Histórico
 
+## 2.3.2
+- **O áudio que você manda tocar vem antes da transcrição.** Às vezes o áudio chegava, você dava play e não ouvia nada: a extensão estava capturando um áudio para transcrever e o seu play caía na proteção contra autoplay, que deixava o som mudo e pausava.
+  - Ao apertar play num áudio, a captura em andamento é cancelada na hora e volta pra fila.
+  - O áudio toca com som mesmo que o WhatsApp demore para baixá-lo (antes, depois de 1,5 s ele já saía mudo).
+  - Enquanto você ouve, e por 2,5 s depois (para o WhatsApp emendar o próximo áudio), a fila não aperta play em nada.
+  - O play que você deu já serve para transcrever aquele áudio, sem tocar de novo escondido.
+  - Corrigido um caso em que duas capturas seguidas deixavam o áudio mudo de vez.
+  - Mesma correção da Neon Suite 1.4.1.
+
 ## 2.3.1
 - **Áudio não toca mais sozinho ao abrir uma conversa.** Para transcrever, a extensão aperta o play do áudio sem som e pausa. O WhatsApp às vezes chamava o play uma segunda vez (áudio ainda baixando) e esse segundo play saía com som.
   - Agora, durante a captura e alguns segundos depois, todo play sem clique seu num balão de áudio fica mudo e é pausado.
